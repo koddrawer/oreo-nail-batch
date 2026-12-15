@@ -24,6 +24,8 @@ from PIL import Image, ImageOps
 
 APP = "Oreo Nail Batch"
 MODEL = "gemini-nano-banana-3"
+NAME_MODEL = "gemini-flash-latest"  # đặt tên ảnh (giống admin oreonails)
+NAME_PREFIX = "press_on_nails__"
 SIZE = "1K"
 USD_PER_IMAGE = 0.0168 + 0.002  # ảnh ra 1K giá Batch + ảnh/chữ đầu vào (ước tính)
 VND_PER_USD = 26000
@@ -59,6 +61,29 @@ def build_prompt(extra: str, with_layout: bool) -> str:
     if extra.strip():
         lines += ["", f"Extra request: {extra.strip()}"]
     return "\n".join(lines)
+
+
+NAME_INSTRUCTIONS = """You name hand-painted press-on nail sets for an online shop (Oreo Nails, US customers).
+Look at the photo and give the set a short, catchy English product name of 2–3 words, in Title Case, like "Midnight Star", "Royal Bloom", "Cherry Kiss".
+Base it on the colors, motifs and mood you see. No brand names, no numbers, no emoji, no words like "nails", "set" or "press-on".
+Answer with JSON only: {"name":"<name>"}."""
+
+
+def clean_name(raw: str) -> str:
+    """ "  cherry   KISS!! " → "Cherry_Kiss" (chỉ chữ cái/số tiếng Anh, nối bằng _) """
+    import re
+    words = re.sub(r"[^A-Za-z0-9 ]+", " ", raw).split()
+    return "_".join(w[:1].upper() + w[1:].lower() for w in words)[:40].strip("_")
+
+
+def unique_path(out: Path, stem: str, ext: str, taken: set[str]) -> Path:
+    """press_on_nails__Cherry_Kiss.png đã có → press_on_nails__Cherry_Kiss_2.png"""
+    n, cand = 1, stem
+    while cand.lower() in taken or any((out / f"{cand}.{e}").exists() for e in ("png", "jpg", "jpeg", "webp")):
+        n += 1
+        cand = f"{stem}_{n}"
+    taken.add(cand.lower())
+    return out / f"{cand}.{ext}"
 
 
 def list_photos(folder: str) -> list[Path]:
@@ -100,7 +125,7 @@ class Engine:
         f = self.c.files.upload(file=str(path), config=types.UploadFileConfig(mime_type=mime_of(path), display_name=path.name))
         return {"file_data": {"mime_type": mime_of(path), "file_uri": f.uri}}
 
-    def submit(self, photos: list[Path], bg: Path, layout: Path | None, out: Path, extra: str) -> dict:
+    def submit(self, photos: list[Path], bg: Path, layout: Path | None, out: Path, extra: str, auto_name: bool = True) -> dict:
         from google.genai import types
 
         ratio = nearest_ratio(bg)
@@ -128,9 +153,58 @@ class Engine:
         up = self.c.files.upload(file=str(jsonl), config=types.UploadFileConfig(display_name="nail-requests", mime_type="jsonl"))
         job = self.c.batches.create(model=MODEL, src=up.name, config={"display_name": f"oreo-nail-{out.name}"[:60]})
         info = {"job": job.name, "keys": keys, "count": len(photos), "created": time.strftime("%Y-%m-%d %H:%M")}
+        if auto_name:
+            try:
+                info["name_job"] = self.submit_names(photos, keys, out)
+            except Exception as e:  # đặt tên lỗi không chặn job ảnh: ảnh giữ tên gốc
+                self.log(f"Không gửi được job đặt tên ({str(e)[:150]}) — ảnh sẽ giữ tên gốc.")
         (out / JOB_FILE).write_text(json.dumps(info, ensure_ascii=False, indent=1), encoding="utf-8")
         jsonl.unlink(missing_ok=True)
         return info
+
+    def submit_names(self, photos: list[Path], keys: dict[str, str], out: Path) -> str:
+        from google.genai import types
+
+        self.log("Gửi job đặt tên ảnh…")
+        jsonl = out / "_names.jsonl"
+        with jsonl.open("w", encoding="utf-8") as f:
+            for key, p in zip(keys, photos):
+                req = {
+                    "systemInstruction": {"parts": [{"text": NAME_INSTRUCTIONS}]},
+                    "contents": [{"role": "user", "parts": [{"text": "Name this set."}, {"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(shrink_jpeg(p, 768)).decode()}}]}],
+                    "generationConfig": {"responseMimeType": "application/json", "temperature": 0.9},
+                }
+                f.write(json.dumps({"key": key, "request": req}) + "\n")
+        up = self.c.files.upload(file=str(jsonl), config=types.UploadFileConfig(display_name="nail-names", mime_type="jsonl"))
+        job = self.c.batches.create(model=NAME_MODEL, src=up.name, config={"display_name": f"oreo-names-{out.name}"[:60]})
+        jsonl.unlink(missing_ok=True)
+        return job.name
+
+    def names(self, name_job: str) -> dict[str, str]:
+        """chờ job đặt tên xong → {key: "Cherry_Kiss"}; lỗi → {} (ảnh giữ tên gốc)"""
+        job = self.c.batches.get(name=name_job)
+        while job.state.name not in DONE:
+            time.sleep(30)
+            job = self.c.batches.get(name=name_job)
+        if job.state.name != "JOB_STATE_SUCCEEDED":
+            self.log(f"Job đặt tên: {STATE_VI.get(job.state.name, job.state.name)} — ảnh giữ tên gốc.")
+            return {}
+        text = self.c.files.download(file=job.dest.file_name).decode("utf-8")
+        result: dict[str, str] = {}
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            try:
+                parts = row["response"]["candidates"][0]["content"]["parts"]
+                raw = "".join(p.get("text", "") for p in parts)
+                m = raw[raw.find("{"): raw.rfind("}") + 1]
+                name = clean_name(str(json.loads(m).get("name", "")) if m else raw)
+                if name:
+                    result[row["key"]] = name
+            except Exception:
+                continue
+        return result
 
     def state(self, name: str):
         return self.c.batches.get(name=name)
@@ -138,7 +212,10 @@ class Engine:
     def cancel(self, name: str):
         self.c.batches.cancel(name=name)
 
-    def download(self, job, info: dict, out: Path) -> tuple[int, list[str]]:
+    def download(self, job, info: dict, out: Path, names: dict[str, str] | None = None) -> tuple[int, list[str]]:
+        names = names or {}
+        taken: set[str] = set()
+        renamed: list[str] = []
         results = out / "_results.jsonl"
         self.log("Tải kết quả về…")
         self.c.files.download(file=job.dest.file_name, destination=str(results))
@@ -148,7 +225,8 @@ class Engine:
                 if not line.strip():
                     continue
                 row = json.loads(line)
-                name = info["keys"].get(row.get("key", ""), row.get("key", "unknown"))
+                key = row.get("key", "")
+                name = info["keys"].get(key, key or "unknown")
                 resp = row.get("response") or {}
                 cands = resp.get("candidates") or [{}]
                 parts = (cands[0].get("content") or {}).get("parts") or []
@@ -159,9 +237,13 @@ class Engine:
                     continue
                 mime = img.get("mimeType") or img.get("mime_type") or "image/png"
                 ext = "jpg" if "jpeg" in mime else mime.split("/")[-1]
-                (out / f"{name}.{ext}").write_bytes(base64.b64decode(img["data"]))
+                target = unique_path(out, NAME_PREFIX + names[key], ext, taken) if key in names else unique_path(out, name, ext, taken)
+                target.write_bytes(base64.b64decode(img["data"]))
+                renamed.append(f"{name},{target.name}")
                 ok += 1
         results.unlink(missing_ok=True)
+        if renamed:
+            (out / "_ten_anh.csv").write_text("anh_goc,anh_ket_qua\n" + "\n".join(renamed), encoding="utf-8-sig")
         if errors:
             (out / "_loi.txt").write_text("\n".join(errors), encoding="utf-8")
         return ok, errors
@@ -184,6 +266,7 @@ class App(tk.Tk):
         self.v_layout = tk.StringVar(value=s.get("layout", ""))
         self.v_out = tk.StringVar(value=s.get("output", ""))
         self.v_info = tk.StringVar(value="")
+        self.v_autoname = tk.BooleanVar(value=s.get("auto_name", True))
         self.build()
         for v in (self.v_in, self.v_out):
             v.trace_add("write", lambda *_: self.refresh_info())
@@ -201,7 +284,7 @@ class App(tk.Tk):
     def save_settings(self):
         SETTINGS_DIR.mkdir(parents=True, exist_ok=True)
         data = {"key": self.v_key.get().strip(), "input": self.v_in.get(), "background": self.v_bg.get(), "layout": self.v_layout.get(), "output": self.v_out.get(),
-                "extra": self.t_extra.get("1.0", "end").strip()}
+                "extra": self.t_extra.get("1.0", "end").strip(), "auto_name": self.v_autoname.get()}
         SETTINGS.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
 
     # -- layout
@@ -238,7 +321,8 @@ class App(tk.Tk):
         self.t_extra.grid(row=5, column=1, columnspan=2, sticky="ew", **pad)
         self.t_extra.insert("1.0", self.load_settings().get("extra", ""))
 
-        ttk.Label(frm, textvariable=self.v_info, foreground="#6b4b3e").grid(row=6, column=0, columnspan=3, sticky="w", **pad)
+        ttk.Checkbutton(frm, text="Tự đặt tên ảnh (press_on_nails__Ten_Bo_Nail)", variable=self.v_autoname).grid(row=6, column=1, sticky="w", **pad)
+        ttk.Label(frm, textvariable=self.v_info, foreground="#6b4b3e").grid(row=6, column=0, sticky="w", **pad)
 
         bar = ttk.Frame(frm)
         bar.grid(row=7, column=0, columnspan=3, sticky="ew", **pad)
@@ -351,9 +435,10 @@ class App(tk.Tk):
             return
         self.save_settings()
         extra = self.t_extra.get("1.0", "end").strip()
+        auto_name = self.v_autoname.get()
 
         def work():
-            info = eng.submit(photos, bg, layout, out, extra)
+            info = eng.submit(photos, bg, layout, out, extra, auto_name)
             self.log(f"Đã gửi job ({info['count']} ảnh). App tự kiểm tra mỗi phút; có thể tắt app, mở lại bấm \"Kiểm tra / tải kết quả\".")
             self.watch(eng, out)
 
@@ -385,7 +470,14 @@ class App(tk.Tk):
             (out / JOB_FILE).rename(out / f"_job_{st.lower()}.json")
             self.q.put(("error", f"Job kết thúc: {STATE_VI.get(st, st)}\n{job.error or ''}"))
             return
-        ok, errors = eng.download(job, info, out)
+        names = {}
+        if info.get("name_job"):
+            self.log("Lấy tên ảnh…")
+            try:
+                names = eng.names(info["name_job"])
+            except Exception as e:
+                self.log(f"Không lấy được tên ({str(e)[:150]}) — ảnh giữ tên gốc.")
+        ok, errors = eng.download(job, info, out, names)
         (out / JOB_FILE).rename(out / "_job_da_tai.json")
         msg = f"Xong: {ok}/{info['count']} ảnh đã lưu vào {out}"
         if errors:
