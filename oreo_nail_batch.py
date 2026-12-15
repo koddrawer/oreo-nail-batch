@@ -24,7 +24,7 @@ from PIL import Image, ImageOps
 
 APP = "Oreo Nail Batch"
 VERSION = "1.2.0"
-UPDATE_REPO = "yeedtegan/oreo-nail-batch"  # repo công khai chứa bản phát hành (Releases) có file OreoNailBatch.exe
+UPDATE_REPO = "koddrawer/oreo-nail-batch"  # repo công khai chứa bản phát hành (Releases) có file OreoNailBatch.exe
 EXE_NAME = "OreoNailBatch.exe"
 MODEL = "gemini-nano-banana-3"
 NAME_MODEL = "gemini-flash-latest"  # đặt tên ảnh (giống admin oreonails)
