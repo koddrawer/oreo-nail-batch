@@ -23,6 +23,9 @@ from tkinter import filedialog, messagebox, ttk
 from PIL import Image, ImageOps
 
 APP = "Oreo Nail Batch"
+VERSION = "1.2.0"
+UPDATE_REPO = "yeedtegan/oreo-nail-batch"  # repo công khai chứa bản phát hành (Releases) có file OreoNailBatch.exe
+EXE_NAME = "OreoNailBatch.exe"
 MODEL = "gemini-nano-banana-3"
 NAME_MODEL = "gemini-flash-latest"  # đặt tên ảnh (giống admin oreonails)
 NAME_PREFIX = "press_on_nails__"
@@ -249,11 +252,64 @@ class Engine:
         return ok, errors
 
 
+# ---------------------------------------------------------------- cập nhật
+def _ver(t: str) -> tuple:
+    import re
+    return tuple(int(x) for x in re.findall(r"\d+", t)[:3]) or (0,)
+
+
+def latest_release() -> dict | None:
+    """{"version": "1.3.0", "url": <link tải exe>, "notes": "..."} nếu có bản mới hơn, không thì None"""
+    import urllib.request
+    req = urllib.request.Request(f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest", headers={"Accept": "application/vnd.github+json", "User-Agent": APP})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        rel = json.loads(r.read().decode("utf-8"))
+    tag = rel.get("tag_name", "")
+    asset = next((a for a in rel.get("assets", []) if a.get("name", "").lower() == EXE_NAME.lower()), None)
+    if not asset or _ver(tag) <= _ver(VERSION):
+        return None
+    return {"version": tag.lstrip("vV"), "url": asset["browser_download_url"], "size": asset.get("size", 0), "notes": (rel.get("body") or "").strip()}
+
+
+def install_update(url: str, progress) -> None:
+    """tải exe mới cạnh exe đang chạy, rồi dùng 1 file .bat: chờ app tắt → thay file → mở lại app"""
+    import subprocess
+    import tempfile
+    import urllib.request
+    exe = Path(sys.executable)
+    new = exe.with_name(exe.stem + ".new.exe")
+    req = urllib.request.Request(url, headers={"User-Agent": APP})
+    with urllib.request.urlopen(req, timeout=60) as r, new.open("wb") as f:
+        total, done = int(r.headers.get("Content-Length") or 0), 0
+        while chunk := r.read(1 << 16):
+            f.write(chunk)
+            done += len(chunk)
+            if total:
+                progress(done * 100 // total)
+    if new.stat().st_size < 1_000_000:
+        new.unlink(missing_ok=True)
+        raise RuntimeError("File tải về không đúng (quá nhỏ).")
+    bat = Path(tempfile.gettempdir()) / "oreo_nail_batch_update.bat"
+    bat.write_text(
+        "@echo off\r\n"
+        f"set PID={os.getpid()}\r\n"
+        ":wait\r\n"
+        'tasklist /FI "PID eq %PID%" | find "%PID%" >nul && (timeout /t 1 /nobreak >nul & goto wait)\r\n'
+        f'move /y "{new}" "{exe}" >nul\r\n'
+        f'start "" "{exe}"\r\n'
+        'del "%~f0"\r\n',
+        encoding="mbcs" if os.name == "nt" else "utf-8",
+        newline="",
+    )
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    subprocess.Popen(["cmd", "/c", str(bat)], creationflags=flags, close_fds=True)
+
+
 # ---------------------------------------------------------------- giao diện
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title(APP)
+        self.title(f"{APP} {VERSION}")
         self.geometry("760x640")
         self.minsize(640, 560)
         self.q: queue.Queue = queue.Queue()
@@ -272,6 +328,7 @@ class App(tk.Tk):
             v.trace_add("write", lambda *_: self.refresh_info())
         self.refresh_info()
         self.after(200, self.pump)
+        self.after(1500, lambda: self.check_update(manual=False))
         self.protocol("WM_DELETE_WINDOW", self.on_close)
 
     # -- settings
@@ -333,6 +390,8 @@ class App(tk.Tk):
         self.b_cancel = ttk.Button(bar, text="Huỷ job", command=self.on_cancel)
         self.b_cancel.pack(side="left")
         ttk.Button(bar, text="Mở thư mục kết quả", command=self.open_out).pack(side="right")
+        self.b_update = ttk.Button(bar, text="Kiểm tra cập nhật", command=lambda: self.check_update(manual=True))
+        self.b_update.pack(side="right", padx=8)
 
         self.prog = ttk.Progressbar(frm, mode="indeterminate")
         self.prog.grid(row=8, column=0, columnspan=3, sticky="ew", **pad)
@@ -364,6 +423,11 @@ class App(tk.Tk):
                     messagebox.showinfo(APP, val)
                 elif kind == "error":
                     messagebox.showerror(APP, val)
+                elif kind == "update":
+                    self.offer_update(val)
+                elif kind == "updated":
+                    self.destroy()
+                    return
         except queue.Empty:
             pass
         self.after(200, self.pump)
@@ -507,6 +571,55 @@ class App(tk.Tk):
             fn()
         except Exception as e:
             self.log("Lỗi: " + str(e)[:300])
+
+    # -- cập nhật
+    def check_update(self, manual: bool):
+        def work():
+            try:
+                rel = latest_release()
+            except Exception as e:
+                if manual:
+                    self.q.put(("error", f"Không kiểm tra được cập nhật.\n{str(e)[:300]}"))
+                return
+            if rel:
+                self.q.put(("update", rel))
+            elif manual:
+                self.q.put(("info", f"Bạn đang dùng bản mới nhất ({VERSION})."))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def offer_update(self, rel: dict):
+        self.b_update.config(text=f"Cập nhật {rel['version']}")
+        notes = f"\n\nCó gì mới:\n{rel['notes'][:600]}" if rel["notes"] else ""
+        if not messagebox.askyesno(APP, f"Có bản mới {rel['version']} (bạn đang dùng {VERSION}).{notes}\n\nCập nhật ngay? App sẽ tự tắt và mở lại."):
+            return
+        if not getattr(sys, "frozen", False):
+            return messagebox.showinfo(APP, "Đang chạy bằng Python (không phải file .exe): tải bản mới trên trang Releases.")
+        if self.busy and not messagebox.askyesno(APP, "App đang chờ job. Job vẫn chạy bên Google; sau khi cập nhật, mở lại và bấm \"Kiểm tra / tải kết quả\".\nTiếp tục?"):
+            return
+
+        def work():
+            self.q.put(("busy", True))
+            try:
+                self.log(f"Đang tải bản {rel['version']}…")
+                last = [-1]
+
+                def progress(pct):
+                    if pct // 10 != last[0]:
+                        last[0] = pct // 10
+                        self.log(f"Tải bản mới {pct}%")
+
+                install_update(rel["url"], progress)
+                try:
+                    self.save_settings()
+                except Exception:
+                    pass
+                self.q.put(("updated", None))
+            except Exception as e:
+                self.q.put(("error", f"Cập nhật lỗi: {str(e)[:300]}"))
+                self.q.put(("busy", False))
+
+        threading.Thread(target=work, daemon=True).start()
 
     def on_close(self):
         try:

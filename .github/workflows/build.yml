@@ -1,7 +1,10 @@
 name: build-exe
 on:
   push:
+    branches: [main, "tool/**"]
   workflow_dispatch:
+permissions:
+  contents: write
 jobs:
   windows:
     runs-on: windows-latest
@@ -16,3 +19,14 @@ jobs:
         with:
           name: OreoNailBatch-exe
           path: dist/OreoNailBatch.exe
+      # repo công khai: mỗi lần đổi VERSION thì tạo bản phát hành (Release) mới — app tự thấy và cập nhật
+      - name: Release
+        if: github.ref == 'refs/heads/main' && !github.event.repository.private
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V=$(grep -m1 '^VERSION = ' oreo_nail_batch.py | cut -d'"' -f2)
+          if gh release view "v$V" >/dev/null 2>&1; then echo "v$V đã có"; exit 0; fi
+          NOTES=$(awk "/^## $V/{f=1;next} /^## /{f=0} f" CHANGELOG.md)
+          gh release create "v$V" dist/OreoNailBatch.exe --title "Oreo Nail Batch $V" --notes "${NOTES:-Bản $V}"
