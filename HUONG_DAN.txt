@@ -1,0 +1,42 @@
+OREO NAIL BATCH — phần mềm ghép bộ nail vào ảnh hộp hàng loạt
+(Gemini Batch API + Nano Banana 3, ảnh ra 1K, giá khoảng 490đ/ảnh)
+==============================================================
+
+A. TẠO FILE .EXE (làm 1 lần, khoảng 3–5 phút)
+--------------------------------------------
+1. Cài Python 3.12 từ https://www.python.org/downloads/
+   Lúc cài, tick ô "Add python.exe to PATH".
+2. Giải nén thư mục này, bấm đúp file TAO_FILE_EXE.bat.
+3. Khi chạy xong, trong thư mục sẽ có file OreoNailBatch.exe.
+   Từ đây chỉ cần file .exe này: chép đi đâu cũng chạy được, không cần Python nữa.
+   Nếu Windows hiện cảnh báo "Windows protected your PC", bấm More info → Run anyway
+   (do file .exe tự tạo nên chưa có chữ ký số).
+
+B. KHOÁ API (làm 1 lần)
+-----------------------
+- Tạo khoá tại https://aistudio.google.com/apikey , trong project đã bật thanh toán và còn tiền nạp trước.
+  Nano Banana 3 không có gói miễn phí.
+- Mở app, dán khoá vào ô "Khoá Gemini API". App lưu khoá trên máy bạn
+  (%APPDATA%\OreoNailBatch), không gửi đi đâu ngoài Google.
+
+C. DÙNG
+-------
+1. Chọn 4 mục:
+   - Thư mục ảnh nail trên tay: chứa các ảnh .jpg/.png/.webp
+   - Ảnh hộp nền: hộp trống có logo
+   - Ảnh mẫu bố cục: ví dụ bộ hồng, không bắt buộc
+   - Thư mục lưu kết quả
+   App hiện số ảnh và chi phí ước tính.
+2. Bấm "Gửi tạo ảnh", rồi xác nhận.
+3. App tự kiểm tra mỗi phút. Thường xong trong vài phút tới vài giờ, tối đa 24 giờ.
+   Khi xong, ảnh được lưu vào thư mục kết quả, mỗi ảnh mang đúng tên ảnh gốc.
+4. Có thể tắt app giữa chừng, job vẫn chạy bên Google.
+   Mở lại app, chọn đúng thư mục kết quả, bấm "Kiểm tra / tải kết quả".
+5. Ảnh lỗi (AI không trả ảnh) được ghi trong file _loi.txt.
+   Muốn chạy lại thì chép riêng các ảnh đó sang thư mục mới rồi gửi lại.
+
+Ô "Yêu cầu thêm" (viết tiếng Anh) dùng để chỉnh cả lô, ví dụ:
+   Keep the nails slightly smaller, leave more of the logo visible
+
+Lưu ý: AI vẽ lại cả ảnh nên thỉnh thoảng logo hoặc nền có thể lệch nhẹ.
+Xem qua ảnh trước khi đăng.
