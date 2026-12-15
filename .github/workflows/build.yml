@@ -1,0 +1,18 @@
+name: build-exe
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install google-genai pillow pyinstaller
+      - run: pyinstaller --noconfirm --onefile --windowed --name OreoNailBatch --collect-submodules google.genai oreo_nail_batch.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OreoNailBatch-exe
+          path: dist/OreoNailBatch.exe

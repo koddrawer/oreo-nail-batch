@@ -1,0 +1,430 @@
+"""
+Oreo Nail Batch — phần mềm ghép hàng loạt bộ nail vào ảnh hộp bằng Gemini Batch API + Nano Banana 3 (ảnh 1K).
+
+Đưa vào: thư mục ảnh bộ nail trên tay + ảnh hộp nền + ảnh mẫu bố cục (tuỳ chọn).
+Nhận về: thư mục ảnh kết quả, mỗi ảnh mang tên ảnh gốc.
+Khoá API lưu trong %APPDATA%\\OreoNailBatch\\settings.json trên máy này.
+"""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import os
+import queue
+import sys
+import threading
+import time
+import tkinter as tk
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+
+from PIL import Image, ImageOps
+
+APP = "Oreo Nail Batch"
+MODEL = "gemini-nano-banana-3"
+SIZE = "1K"
+USD_PER_IMAGE = 0.0168 + 0.002  # ảnh ra 1K giá Batch + ảnh/chữ đầu vào (ước tính)
+VND_PER_USD = 26000
+IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp"}
+JOB_FILE = "_batch_job.json"
+DONE = {"JOB_STATE_SUCCEEDED", "JOB_STATE_FAILED", "JOB_STATE_CANCELLED", "JOB_STATE_EXPIRED"}
+STATE_VI = {
+    "JOB_STATE_PENDING": "đang xếp hàng",
+    "JOB_STATE_RUNNING": "đang tạo ảnh",
+    "JOB_STATE_SUCCEEDED": "xong",
+    "JOB_STATE_FAILED": "thất bại",
+    "JOB_STATE_CANCELLED": "đã huỷ",
+    "JOB_STATE_EXPIRED": "hết hạn (quá 48 giờ)",
+}
+RATIOS = {"1:1": 1, "2:3": 2 / 3, "3:2": 3 / 2, "3:4": 3 / 4, "4:3": 4 / 3, "4:5": 4 / 5, "5:4": 5 / 4, "9:16": 9 / 16, "16:9": 16 / 9}
+
+SETTINGS_DIR = Path(os.environ.get("APPDATA") or Path.home() / ".config") / "OreoNailBatch"
+SETTINGS = SETTINGS_DIR / "settings.json"
+
+
+def build_prompt(extra: str, with_layout: bool) -> str:
+    """giống nút "Sửa ảnh bằng AI" trong admin oreonails: ảnh 1 = nền hộp, ảnh 2 = bộ nail, ảnh 3 = mẫu bố cục"""
+    lines = [
+        "Image 1 is the BACKGROUND photo: the shop's product display (here an open clear case with a white card printed with the brand logo). Keep it exactly as it is — same case, card, logo, angle, framing, colors and lighting. Do not redraw, move, crop or change the logo or any part of the background.",
+        "Image 2 is a photo of a hand-painted press-on nail set. Cut out only the press-on nails from image 2 (ignore its background, hands, tray, stickers or any other objects) and keep every nail exactly as it is — same designs, colors, shapes, LENGTHS, proportions, charms and number of nails. Do not invent, repaint, swap, shorten or slim any nail.",
+        "Image 3 shows ONLY the layout and scale to copy (never its nail designs, colors or text): place the nails from image 2 on the card in image 1 the same way — two rows of five, the long nails lying almost horizontally side by side, each row filling most of the card's width, the top row above the logo and the bottom row below it, both rows slightly overlapping the logo's top and bottom edges."
+        if with_layout
+        else "Place those nails on the card in image 1 in two rows of five, the long nails lying almost horizontally side by side, each row filling most of the card's width, the top row above the logo and the bottom row below it, both rows slightly overlapping the logo's top and bottom edges.",
+        "The nails must be LARGE: the set should cover most of the card, each nail at its full natural length (as long as in image 2 relative to its width), like a close-up product shot — never small, short or with lots of empty card around them. Follow the card's angle and perspective.",
+        "Make it look like one real photo: matching light, glossy highlights and soft contact shadows of the nails on the card. Sharp focus, high-end e-commerce product photo.",
+        "Return exactly one photorealistic image. Add no other text, letters or watermark.",
+    ]
+    if extra.strip():
+        lines += ["", f"Extra request: {extra.strip()}"]
+    return "\n".join(lines)
+
+
+def list_photos(folder: str) -> list[Path]:
+    p = Path(folder)
+    return sorted(x for x in p.iterdir() if x.suffix.lower() in IMAGE_EXT) if p.is_dir() else []
+
+
+def nearest_ratio(path: Path) -> str:
+    with Image.open(path) as im:
+        w, h = ImageOps.exif_transpose(im).size
+    return min(RATIOS, key=lambda k: abs(RATIOS[k] - w / h))
+
+
+def shrink_jpeg(path: Path, max_side: int = 2048) -> bytes:
+    with Image.open(path) as im:
+        im = ImageOps.exif_transpose(im).convert("RGB")
+        im.thumbnail((max_side, max_side), Image.LANCZOS)
+        buf = io.BytesIO()
+        im.save(buf, "JPEG", quality=92)
+        return buf.getvalue()
+
+
+def mime_of(path: Path) -> str:
+    return {".png": "image/png", ".webp": "image/webp"}.get(path.suffix.lower(), "image/jpeg")
+
+
+# ---------------------------------------------------------------- Gemini (chạy trong luồng nền)
+class Engine:
+    def __init__(self, key: str, log):
+        from google import genai  # nạp chậm: mở app nhanh hơn
+
+        self.genai = genai
+        self.c = genai.Client(api_key=key)
+        self.log = log
+
+    def upload_image(self, path: Path) -> dict:
+        from google.genai import types
+
+        f = self.c.files.upload(file=str(path), config=types.UploadFileConfig(mime_type=mime_of(path), display_name=path.name))
+        return {"file_data": {"mime_type": mime_of(path), "file_uri": f.uri}}
+
+    def submit(self, photos: list[Path], bg: Path, layout: Path | None, out: Path, extra: str) -> dict:
+        from google.genai import types
+
+        ratio = nearest_ratio(bg)
+        self.log(f"Tải ảnh nền{' và ảnh mẫu' if layout else ''} lên Google…")
+        bg_part = self.upload_image(bg)
+        layout_part = self.upload_image(layout) if layout else None
+        prompt = build_prompt(extra, bool(layout_part))
+        jsonl = out / "_requests.jsonl"
+        keys: dict[str, str] = {}
+        with jsonl.open("w", encoding="utf-8") as f:
+            for i, p in enumerate(photos):
+                key = f"img{i:05d}"
+                keys[key] = p.stem
+                parts = [{"text": prompt}, bg_part, {"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(shrink_jpeg(p)).decode()}}]
+                if layout_part:
+                    parts.append(layout_part)
+                req = {
+                    "contents": [{"role": "user", "parts": parts}],
+                    "generationConfig": {"responseModalities": ["IMAGE"], "imageConfig": {"imageSize": SIZE, "aspectRatio": ratio}},
+                }
+                f.write(json.dumps({"key": key, "request": req}) + "\n")
+                if (i + 1) % 10 == 0 or i + 1 == len(photos):
+                    self.log(f"Chuẩn bị ảnh {i + 1}/{len(photos)}")
+        self.log(f"Gửi danh sách yêu cầu ({jsonl.stat().st_size / 1048576:.0f}MB)…")
+        up = self.c.files.upload(file=str(jsonl), config=types.UploadFileConfig(display_name="nail-requests", mime_type="jsonl"))
+        job = self.c.batches.create(model=MODEL, src=up.name, config={"display_name": f"oreo-nail-{out.name}"[:60]})
+        info = {"job": job.name, "keys": keys, "count": len(photos), "created": time.strftime("%Y-%m-%d %H:%M")}
+        (out / JOB_FILE).write_text(json.dumps(info, ensure_ascii=False, indent=1), encoding="utf-8")
+        jsonl.unlink(missing_ok=True)
+        return info
+
+    def state(self, name: str):
+        return self.c.batches.get(name=name)
+
+    def cancel(self, name: str):
+        self.c.batches.cancel(name=name)
+
+    def download(self, job, info: dict, out: Path) -> tuple[int, list[str]]:
+        results = out / "_results.jsonl"
+        self.log("Tải kết quả về…")
+        self.c.files.download(file=job.dest.file_name, destination=str(results))
+        ok, errors = 0, []
+        with results.open(encoding="utf-8") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                name = info["keys"].get(row.get("key", ""), row.get("key", "unknown"))
+                resp = row.get("response") or {}
+                cands = resp.get("candidates") or [{}]
+                parts = (cands[0].get("content") or {}).get("parts") or []
+                img = next((p.get("inlineData") or p.get("inline_data") for p in parts if p.get("inlineData") or p.get("inline_data")), None)
+                if not img:
+                    reason = row.get("error") or cands[0].get("finishReason") or (resp.get("promptFeedback") or {}).get("blockReason") or "không có ảnh"
+                    errors.append(f"{name}: {reason}")
+                    continue
+                mime = img.get("mimeType") or img.get("mime_type") or "image/png"
+                ext = "jpg" if "jpeg" in mime else mime.split("/")[-1]
+                (out / f"{name}.{ext}").write_bytes(base64.b64decode(img["data"]))
+                ok += 1
+        results.unlink(missing_ok=True)
+        if errors:
+            (out / "_loi.txt").write_text("\n".join(errors), encoding="utf-8")
+        return ok, errors
+
+
+# ---------------------------------------------------------------- giao diện
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title(APP)
+        self.geometry("760x640")
+        self.minsize(640, 560)
+        self.q: queue.Queue = queue.Queue()
+        self.busy = False
+        self.watching: str | None = None
+        s = self.load_settings()
+        self.v_key = tk.StringVar(value=s.get("key", ""))
+        self.v_in = tk.StringVar(value=s.get("input", ""))
+        self.v_bg = tk.StringVar(value=s.get("background", ""))
+        self.v_layout = tk.StringVar(value=s.get("layout", ""))
+        self.v_out = tk.StringVar(value=s.get("output", ""))
+        self.v_info = tk.StringVar(value="")
+        self.build()
+        for v in (self.v_in, self.v_out):
+            v.trace_add("write", lambda *_: self.refresh_info())
+        self.refresh_info()
+        self.after(200, self.pump)
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
+
+    # -- settings
+    def load_settings(self) -> dict:
+        try:
+            return json.loads(SETTINGS.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+
+    def save_settings(self):
+        SETTINGS_DIR.mkdir(parents=True, exist_ok=True)
+        data = {"key": self.v_key.get().strip(), "input": self.v_in.get(), "background": self.v_bg.get(), "layout": self.v_layout.get(), "output": self.v_out.get(),
+                "extra": self.t_extra.get("1.0", "end").strip()}
+        SETTINGS.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+
+    # -- layout
+    def build(self):
+        pad = {"padx": 10, "pady": 4}
+        frm = ttk.Frame(self)
+        frm.pack(fill="both", expand=True, padx=8, pady=8)
+        frm.columnconfigure(1, weight=1)
+
+        ttk.Label(frm, text="Khoá Gemini API").grid(row=0, column=0, sticky="w", **pad)
+        e = ttk.Entry(frm, textvariable=self.v_key, show="•")
+        e.grid(row=0, column=1, sticky="ew", **pad)
+        self.key_btn = ttk.Button(frm, text="Hiện", width=8, command=lambda: (e.config(show="" if e.cget("show") else "•"), self.key_btn.config(text="Ẩn" if not e.cget("show") else "Hiện")))
+        self.key_btn.grid(row=0, column=2, **pad)
+
+        def picker(row, label, var, folder):
+            ttk.Label(frm, text=label).grid(row=row, column=0, sticky="w", **pad)
+            ttk.Entry(frm, textvariable=var).grid(row=row, column=1, sticky="ew", **pad)
+
+            def choose():
+                v = filedialog.askdirectory() if folder else filedialog.askopenfilename(filetypes=[("Ảnh", "*.jpg *.jpeg *.png *.webp")])
+                if v:
+                    var.set(v)
+
+            ttk.Button(frm, text="Chọn…", width=8, command=choose).grid(row=row, column=2, **pad)
+
+        picker(1, "Thư mục ảnh nail trên tay", self.v_in, True)
+        picker(2, "Ảnh hộp nền", self.v_bg, False)
+        picker(3, "Ảnh mẫu bố cục (tuỳ chọn)", self.v_layout, False)
+        picker(4, "Thư mục lưu kết quả", self.v_out, True)
+
+        ttk.Label(frm, text="Yêu cầu thêm (tiếng Anh, tuỳ chọn)").grid(row=5, column=0, sticky="nw", **pad)
+        self.t_extra = tk.Text(frm, height=3, wrap="word")
+        self.t_extra.grid(row=5, column=1, columnspan=2, sticky="ew", **pad)
+        self.t_extra.insert("1.0", self.load_settings().get("extra", ""))
+
+        ttk.Label(frm, textvariable=self.v_info, foreground="#6b4b3e").grid(row=6, column=0, columnspan=3, sticky="w", **pad)
+
+        bar = ttk.Frame(frm)
+        bar.grid(row=7, column=0, columnspan=3, sticky="ew", **pad)
+        self.b_send = ttk.Button(bar, text="Gửi tạo ảnh", command=self.on_send)
+        self.b_send.pack(side="left")
+        self.b_check = ttk.Button(bar, text="Kiểm tra / tải kết quả", command=self.on_check)
+        self.b_check.pack(side="left", padx=8)
+        self.b_cancel = ttk.Button(bar, text="Huỷ job", command=self.on_cancel)
+        self.b_cancel.pack(side="left")
+        ttk.Button(bar, text="Mở thư mục kết quả", command=self.open_out).pack(side="right")
+
+        self.prog = ttk.Progressbar(frm, mode="indeterminate")
+        self.prog.grid(row=8, column=0, columnspan=3, sticky="ew", **pad)
+
+        self.t_log = tk.Text(frm, height=14, state="disabled", wrap="word", background="#fbf6f3")
+        self.t_log.grid(row=9, column=0, columnspan=3, sticky="nsew", **pad)
+        frm.rowconfigure(9, weight=1)
+        self.log(f"Ảnh ra {SIZE} · model {MODEL} · Batch API (giá 1/2). Thường xong trong vài phút tới vài giờ, tối đa 24 giờ.")
+        out = self.v_out.get()
+        if out and (Path(out) / JOB_FILE).exists():
+            self.log("Thư mục kết quả đang có job chưa tải — bấm \"Kiểm tra / tải kết quả\".")
+
+    # -- helpers
+    def log(self, msg: str):
+        self.q.put(("log", msg))
+
+    def pump(self):
+        try:
+            while True:
+                kind, val = self.q.get_nowait()
+                if kind == "log":
+                    self.t_log.config(state="normal")
+                    self.t_log.insert("end", time.strftime("%H:%M  ") + val + "\n")
+                    self.t_log.see("end")
+                    self.t_log.config(state="disabled")
+                elif kind == "busy":
+                    self.set_busy(val)
+                elif kind == "info":
+                    messagebox.showinfo(APP, val)
+                elif kind == "error":
+                    messagebox.showerror(APP, val)
+        except queue.Empty:
+            pass
+        self.after(200, self.pump)
+
+    def set_busy(self, on: bool):
+        self.busy = on
+        for b in (self.b_send, self.b_check):
+            b.config(state="disabled" if on else "normal")
+        self.prog.start(12) if on else self.prog.stop()
+
+    def refresh_info(self):
+        n = len(list_photos(self.v_in.get())) if self.v_in.get() else 0
+        cost = n * USD_PER_IMAGE
+        txt = f"{n} ảnh · ước tính ~${cost:.2f} (~{cost * VND_PER_USD:,.0f}đ)".replace(",", ".") if n else "Chọn thư mục ảnh để xem số ảnh và chi phí ước tính."
+        self.v_info.set(txt)
+
+    def open_out(self):
+        out = self.v_out.get()
+        if out and Path(out).is_dir():
+            os.startfile(out) if hasattr(os, "startfile") else None
+
+    def engine(self) -> Engine | None:
+        key = self.v_key.get().strip()
+        if not key:
+            messagebox.showwarning(APP, "Nhập khoá Gemini API trước (tạo ở aistudio.google.com/apikey).")
+            return None
+        return Engine(key, self.log)
+
+    def run_bg(self, fn):
+        def wrap():
+            self.q.put(("busy", True))
+            try:
+                fn()
+            except Exception as e:  # lỗi mạng / khoá / tiền: báo ra màn hình
+                msg = str(e)
+                if "402" in msg or "prepay" in msg.lower() or "billing" in msg.lower():
+                    msg = "Tài khoản Gemini API đã hết tiền nạp trước hoặc chưa bật thanh toán.\n\n" + msg
+                elif "API_KEY_INVALID" in msg or "401" in msg or "403" in msg:
+                    msg = "Khoá API không đúng hoặc không có quyền dùng model này.\n\n" + msg
+                self.log("Lỗi: " + msg.splitlines()[-1][:300])
+                self.q.put(("error", msg[:1500]))
+            finally:
+                self.q.put(("busy", False))
+
+        threading.Thread(target=wrap, daemon=True).start()
+
+    # -- actions
+    def on_send(self):
+        photos = list_photos(self.v_in.get())
+        bg = Path(self.v_bg.get()) if self.v_bg.get() else None
+        layout = Path(self.v_layout.get()) if self.v_layout.get().strip() else None
+        out = Path(self.v_out.get()) if self.v_out.get() else None
+        if not photos:
+            return messagebox.showwarning(APP, "Thư mục ảnh nail không có ảnh .jpg/.png/.webp.")
+        if not bg or not bg.is_file():
+            return messagebox.showwarning(APP, "Chọn ảnh hộp nền.")
+        if layout and not layout.is_file():
+            return messagebox.showwarning(APP, "Không thấy ảnh mẫu bố cục.")
+        if not out:
+            return messagebox.showwarning(APP, "Chọn thư mục lưu kết quả.")
+        out.mkdir(parents=True, exist_ok=True)
+        if (out / JOB_FILE).exists() and not messagebox.askyesno(APP, "Thư mục kết quả đang có job trước đó chưa tải.\nVẫn gửi job mới (job cũ sẽ không tải được từ app nữa)?"):
+            return
+        cost = len(photos) * USD_PER_IMAGE
+        if not messagebox.askyesno(APP, f"Gửi {len(photos)} ảnh lên Google để tạo ảnh {SIZE}?\nChi phí ước tính ~${cost:.2f} (~{cost * VND_PER_USD:,.0f}đ).".replace(",", ".")):
+            return
+        eng = self.engine()
+        if not eng:
+            return
+        self.save_settings()
+        extra = self.t_extra.get("1.0", "end").strip()
+
+        def work():
+            info = eng.submit(photos, bg, layout, out, extra)
+            self.log(f"Đã gửi job ({info['count']} ảnh). App tự kiểm tra mỗi phút; có thể tắt app, mở lại bấm \"Kiểm tra / tải kết quả\".")
+            self.watch(eng, out)
+
+        self.run_bg(work)
+
+    def on_check(self):
+        out = Path(self.v_out.get()) if self.v_out.get() else None
+        if not out or not (out / JOB_FILE).exists():
+            return messagebox.showinfo(APP, "Thư mục kết quả không có job nào đang chờ.")
+        eng = self.engine()
+        if not eng:
+            return
+        self.save_settings()
+        self.run_bg(lambda: self.watch(eng, out))
+
+    def watch(self, eng: Engine, out: Path):
+        info = json.loads((out / JOB_FILE).read_text(encoding="utf-8"))
+        last = None
+        while True:
+            job = eng.state(info["job"])
+            st = job.state.name
+            if st != last:
+                self.log(f"Job: {STATE_VI.get(st, st)}")
+                last = st
+            if st in DONE:
+                break
+            time.sleep(60)
+        if st != "JOB_STATE_SUCCEEDED":
+            (out / JOB_FILE).rename(out / f"_job_{st.lower()}.json")
+            self.q.put(("error", f"Job kết thúc: {STATE_VI.get(st, st)}\n{job.error or ''}"))
+            return
+        ok, errors = eng.download(job, info, out)
+        (out / JOB_FILE).rename(out / "_job_da_tai.json")
+        msg = f"Xong: {ok}/{info['count']} ảnh đã lưu vào {out}"
+        if errors:
+            msg += f"\n{len(errors)} ảnh lỗi — danh sách trong _loi.txt (chạy lại riêng các ảnh đó)."
+        self.log(msg.replace("\n", " · "))
+        self.q.put(("info", msg))
+
+    def on_cancel(self):
+        out = Path(self.v_out.get()) if self.v_out.get() else None
+        if not out or not (out / JOB_FILE).exists():
+            return messagebox.showinfo(APP, "Không có job nào để huỷ.")
+        if not messagebox.askyesno(APP, "Huỷ job đang chạy? Ảnh đã tạo xong trong job này sẽ không lấy được."):
+            return
+        eng = self.engine()
+        if not eng:
+            return
+        info = json.loads((out / JOB_FILE).read_text(encoding="utf-8"))
+
+        def work():
+            eng.cancel(info["job"])
+            self.log("Đã gửi lệnh huỷ job.")
+
+        threading.Thread(target=lambda: self._safe(work), daemon=True).start()
+
+    def _safe(self, fn):
+        try:
+            fn()
+        except Exception as e:
+            self.log("Lỗi: " + str(e)[:300])
+
+    def on_close(self):
+        try:
+            self.save_settings()
+        except Exception:
+            pass
+        if self.busy and not messagebox.askyesno(APP, "App đang chờ job. Tắt app thì job vẫn chạy bên Google — mở lại và bấm \"Kiểm tra / tải kết quả\" để lấy ảnh.\nTắt app?"):
+            return
+        self.destroy()
+
+
+if __name__ == "__main__":
+    App().mainloop()
