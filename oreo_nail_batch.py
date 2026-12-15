@@ -23,11 +23,12 @@ from tkinter import filedialog, messagebox, ttk
 from PIL import Image, ImageOps
 
 APP = "Oreo Nail Batch"
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 UPDATE_REPO = "koddrawer/oreo-nail-batch"  # repo công khai chứa bản phát hành (Releases) có file OreoNailBatch.exe
 EXE_NAME = "OreoNailBatch.exe"
 MODEL = "gemini-nano-banana-3"
-NAME_MODEL = "gemini-flash-latest"  # đặt tên ảnh (giống admin oreonails)
+NAME_MODEL = "gemini-flash-latest"  # đặt tên ngay (không batch) — giống admin oreonails
+NAME_BATCH_FALLBACK = ["gemini-2.5-flash-lite", "gemini-2.5-flash"]  # khi không dò được model Flash mới nhất có Batch
 NAME_PREFIX = "press_on_nails__"
 SIZE = "1K"
 USD_PER_IMAGE = 0.0168 + 0.002  # ảnh ra 1K giá Batch + ảnh/chữ đầu vào (ước tính)
@@ -155,12 +156,13 @@ class Engine:
         self.log(f"Gửi danh sách yêu cầu ({jsonl.stat().st_size / 1048576:.0f}MB)…")
         up = self.c.files.upload(file=str(jsonl), config=types.UploadFileConfig(display_name="nail-requests", mime_type="jsonl"))
         job = self.c.batches.create(model=MODEL, src=up.name, config={"display_name": f"oreo-nail-{out.name}"[:60]})
-        info = {"job": job.name, "keys": keys, "count": len(photos), "created": time.strftime("%Y-%m-%d %H:%M")}
+        info = {"job": job.name, "keys": keys, "count": len(photos), "created": time.strftime("%Y-%m-%d %H:%M"), "auto_name": auto_name}
         if auto_name:
             try:
                 info["name_job"] = self.submit_names(photos, keys, out)
             except Exception as e:  # đặt tên lỗi không chặn job ảnh: ảnh giữ tên gốc
-                self.log(f"Không gửi được job đặt tên ({str(e)[:150]}) — ảnh sẽ giữ tên gốc.")
+                self.log(f"Không gửi được job đặt tên ({str(e)[:150]}) — sẽ đặt tên sau khi tải ảnh về.")
+            (out / "_names.jsonl").unlink(missing_ok=True)
         (out / JOB_FILE).write_text(json.dumps(info, ensure_ascii=False, indent=1), encoding="utf-8")
         jsonl.unlink(missing_ok=True)
         return info
@@ -179,9 +181,78 @@ class Engine:
                 }
                 f.write(json.dumps({"key": key, "request": req}) + "\n")
         up = self.c.files.upload(file=str(jsonl), config=types.UploadFileConfig(display_name="nail-names", mime_type="jsonl"))
-        job = self.c.batches.create(model=NAME_MODEL, src=up.name, config={"display_name": f"oreo-names-{out.name}"[:60]})
+        job, last = None, None
+        for model in self.batch_text_models():
+            try:
+                job = self.c.batches.create(model=model, src=up.name, config={"display_name": f"oreo-names-{out.name}"[:60]})
+                self.log(f"Job đặt tên dùng {model}.")
+                break
+            except Exception as e:
+                last = e
+        if job is None:
+            raise last or RuntimeError("không có model đặt tên")
         jsonl.unlink(missing_ok=True)
         return job.name
+
+    def batch_text_models(self) -> list[str]:
+        """model chữ loại Flash có Batch, mới nhất trước (dò từ tài khoản), rồi danh sách dự phòng"""
+        found = []
+        try:
+            for m in self.c.models.list():
+                n = (m.name or "").removeprefix("models/")
+                acts = m.supported_actions or []
+                if "batchGenerateContent" in acts and "flash" in n and not any(x in n for x in ("image", "tts", "audio", "live", "embed", "exp")):
+                    found.append(n)
+        except Exception:
+            pass
+        found.sort(key=lambda n: (("preview" not in n), _ver(n), "lite" in n), reverse=True)
+        return found[:3] + [m for m in NAME_BATCH_FALLBACK if m not in found[:3]]
+
+    def name_image(self, path: Path) -> str:
+        """đặt tên ngay 1 ảnh (không batch) → "Cherry_Kiss" hoặc "" """
+        from google.genai import types
+
+        res = self.c.models.generate_content(
+            model=NAME_MODEL,
+            contents=[types.Part.from_bytes(data=shrink_jpeg(path, 768), mime_type="image/jpeg"), "Name this set."],
+            config=types.GenerateContentConfig(system_instruction=NAME_INSTRUCTIONS, response_mime_type="application/json", temperature=0.9),
+        )
+        raw = res.text or ""
+        m = raw[raw.find("{"): raw.rfind("}") + 1]
+        try:
+            return clean_name(str(json.loads(m).get("name", "")) if m else raw)
+        except Exception:
+            return clean_name(raw)
+
+    def rename_folder(self, out: Path, files: list[Path]) -> int:
+        """đặt tên ngay cho các ảnh chưa có tên dạng press_on_nails__… → số ảnh đã đổi"""
+        taken: set[str] = set()
+        rows, done = [], 0
+        for i, f in enumerate(files):
+            try:
+                name = self.name_image(f)
+            except Exception as e:
+                self.log(f"{f.name}: không đặt được tên ({str(e)[:120]})")
+                continue
+            if not name:
+                continue
+            target = unique_path(out, NAME_PREFIX + name, f.suffix.lstrip(".").lower(), taken)
+            f.rename(target)
+            rows.append(f"{f.stem},{target.name}")
+            done += 1
+            self.log(f"Đặt tên {i + 1}/{len(files)}: {target.name}")
+        if rows:
+            csv = out / "_ten_anh.csv"
+            old = [r.split(",", 1) for r in (csv.read_text(encoding="utf-8-sig").splitlines()[1:] if csv.exists() else []) if "," in r]
+            by_result = {res: orig for orig, res in old}
+            new = {}
+            for r in rows:
+                stem, res = r.split(",", 1)
+                prev = next((k for k in by_result if Path(k).stem == stem), None)
+                new[res] = by_result.pop(prev) if prev else stem
+            merged = [f"{o},{r}" for r, o in by_result.items()] + [f"{o},{r}" for r, o in new.items()]
+            csv.write_text("anh_goc,anh_ket_qua\n" + "\n".join(merged), encoding="utf-8-sig")
+        return done
 
     def names(self, name_job: str) -> dict[str, str]:
         """chờ job đặt tên xong → {key: "Cherry_Kiss"}; lỗi → {} (ảnh giữ tên gốc)"""
@@ -223,6 +294,7 @@ class Engine:
         self.log("Tải kết quả về…")
         self.c.files.download(file=job.dest.file_name, destination=str(results))
         ok, errors = 0, []
+        self.unnamed: list[Path] = []
         with results.open(encoding="utf-8") as f:
             for line in f:
                 if not line.strip():
@@ -242,6 +314,8 @@ class Engine:
                 ext = "jpg" if "jpeg" in mime else mime.split("/")[-1]
                 target = unique_path(out, NAME_PREFIX + names[key], ext, taken) if key in names else unique_path(out, name, ext, taken)
                 target.write_bytes(base64.b64decode(img["data"]))
+                if key not in names:
+                    self.unnamed.append(target)
                 renamed.append(f"{name},{target.name}")
                 ok += 1
         results.unlink(missing_ok=True)
@@ -389,16 +463,19 @@ class App(tk.Tk):
         self.b_check.pack(side="left", padx=8)
         self.b_cancel = ttk.Button(bar, text="Huỷ job", command=self.on_cancel)
         self.b_cancel.pack(side="left")
-        ttk.Button(bar, text="Mở thư mục kết quả", command=self.open_out).pack(side="right")
-        self.b_update = ttk.Button(bar, text="Kiểm tra cập nhật", command=lambda: self.check_update(manual=True))
-        self.b_update.pack(side="right", padx=8)
+        bar2 = ttk.Frame(frm)
+        bar2.grid(row=8, column=0, columnspan=3, sticky="ew", **pad)
+        ttk.Button(bar2, text="Đặt tên ảnh trong thư mục", command=self.on_rename).pack(side="left")
+        ttk.Button(bar2, text="Mở thư mục kết quả", command=self.open_out).pack(side="left", padx=8)
+        self.b_update = ttk.Button(bar2, text="Kiểm tra cập nhật", command=lambda: self.check_update(manual=True))
+        self.b_update.pack(side="right")
 
         self.prog = ttk.Progressbar(frm, mode="indeterminate")
-        self.prog.grid(row=8, column=0, columnspan=3, sticky="ew", **pad)
+        self.prog.grid(row=9, column=0, columnspan=3, sticky="ew", **pad)
 
         self.t_log = tk.Text(frm, height=14, state="disabled", wrap="word", background="#fbf6f3")
-        self.t_log.grid(row=9, column=0, columnspan=3, sticky="nsew", **pad)
-        frm.rowconfigure(9, weight=1)
+        self.t_log.grid(row=10, column=0, columnspan=3, sticky="nsew", **pad)
+        frm.rowconfigure(10, weight=1)
         self.log(f"Ảnh ra {SIZE} · model {MODEL} · Batch API (giá 1/2). Thường xong trong vài phút tới vài giờ, tối đa 24 giờ.")
         out = self.v_out.get()
         if out and (Path(out) / JOB_FILE).exists():
@@ -542,12 +619,34 @@ class App(tk.Tk):
             except Exception as e:
                 self.log(f"Không lấy được tên ({str(e)[:150]}) — ảnh giữ tên gốc.")
         ok, errors = eng.download(job, info, out, names)
+        if info.get("auto_name", True) and eng.unnamed:
+            self.log(f"Đặt tên trực tiếp cho {len(eng.unnamed)} ảnh chưa có tên…")
+            eng.rename_folder(out, eng.unnamed)
         (out / JOB_FILE).rename(out / "_job_da_tai.json")
         msg = f"Xong: {ok}/{info['count']} ảnh đã lưu vào {out}"
         if errors:
             msg += f"\n{len(errors)} ảnh lỗi — danh sách trong _loi.txt (chạy lại riêng các ảnh đó)."
         self.log(msg.replace("\n", " · "))
         self.q.put(("info", msg))
+
+    def on_rename(self):
+        out = Path(self.v_out.get()) if self.v_out.get() else None
+        files = [f for f in list_photos(str(out))] if out else []
+        files = [f for f in files if not f.stem.lower().startswith(NAME_PREFIX)]
+        if not files:
+            return messagebox.showinfo(APP, "Thư mục kết quả không có ảnh nào cần đặt tên.")
+        if not messagebox.askyesno(APP, f"Đặt tên cho {len(files)} ảnh trong thư mục kết quả theo dạng {NAME_PREFIX}Ten_Bo_Nail?\n(Tên cũ được ghi lại trong _ten_anh.csv)"):
+            return
+        eng = self.engine()
+        if not eng:
+            return
+
+        def work():
+            n = eng.rename_folder(out, files)
+            self.log(f"Đã đặt tên {n}/{len(files)} ảnh.")
+            self.q.put(("info", f"Đã đặt tên {n}/{len(files)} ảnh."))
+
+        self.run_bg(work)
 
     def on_cancel(self):
         out = Path(self.v_out.get()) if self.v_out.get() else None
