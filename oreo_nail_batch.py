@@ -1,7 +1,7 @@
 """
 Oreo Nail Batch — phần mềm ghép hàng loạt bộ nail vào ảnh hộp bằng Gemini Batch API + Nano Banana 3 (ảnh 1K).
 
-Đưa vào: thư mục ảnh bộ nail trên tay + ảnh hộp nền + ảnh mẫu bố cục (tuỳ chọn).
+Đưa vào: thư mục ảnh bộ nail (trên tay hoặc bộ rời) + ảnh hộp nền và/hoặc ảnh bàn tay mẫu.
 Nhận về: thư mục ảnh kết quả, mỗi ảnh mang tên ảnh gốc.
 Khoá API lưu trong %APPDATA%\\OreoNailBatch\\settings.json trên máy này.
 """
@@ -23,7 +23,7 @@ from tkinter import filedialog, messagebox, ttk
 from PIL import Image, ImageOps
 
 APP = "Oreo Nail Batch"
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 UPDATE_REPO = "koddrawer/oreo-nail-batch"  # repo công khai chứa bản phát hành (Releases) có file OreoNailBatch.exe
 EXE_NAME = "OreoNailBatch.exe"
 MODEL = "gemini-nano-banana-3"
@@ -54,7 +54,8 @@ def build_prompt(extra: str, with_layout: bool) -> str:
     """giống nút "Sửa ảnh bằng AI" trong admin oreonails: ảnh 1 = nền hộp, ảnh 2 = bộ nail, ảnh 3 = mẫu bố cục"""
     lines = [
         "Image 1 is the BACKGROUND photo: the shop's product display (here an open clear case with a white card printed with the brand logo). Keep it exactly as it is — same case, card, logo, angle, framing, colors and lighting. Do not redraw, move, crop or change the logo or any part of the background.",
-        "Image 2 is a photo of a hand-painted press-on nail set. Cut out only the press-on nails from image 2 (ignore its background, hands, tray, stickers or any other objects) and keep every nail exactly as it is — same designs, colors, shapes, LENGTHS, proportions, charms and number of nails. Do not invent, repaint, swap, shorten or slim any nail.",
+        "Image 2 shows a hand-painted press-on nail set — either worn on a real hand, or as loose nails (on a tray, card, stand, in a box or laid flat). Take only the press-on nails from image 2 (ignore its background, hands, fingers, tray, stickers or any other objects) and keep every nail exactly as it is — same designs, colors, shapes, LENGTHS, proportions, charms and finish. Do not invent, repaint, swap, shorten or slim any nail.",
+        "If image 2 shows the nails on a hand, recreate each nail as a whole press-on nail (full nail shape, no finger or skin). If it shows fewer than ten nails (for example one hand of five), use those designs for both rows as a matching left/right pair set.",
         "Image 3 shows ONLY the layout and scale to copy (never its nail designs, colors or text): place the nails from image 2 on the card in image 1 the same way — two rows of five, the long nails lying almost horizontally side by side, each row filling most of the card's width, the top row above the logo and the bottom row below it, both rows slightly overlapping the logo's top and bottom edges."
         if with_layout
         else "Place those nails on the card in image 1 in two rows of five, the long nails lying almost horizontally side by side, each row filling most of the card's width, the top row above the logo and the bottom row below it, both rows slightly overlapping the logo's top and bottom edges.",
@@ -77,8 +78,8 @@ def build_hand_prompt(extra: str) -> str:
     """ảnh 1 = bàn tay mẫu (giữ nguyên), ảnh 2 = bộ nail gốc → khoác bộ nail lên tay mẫu"""
     lines = [
         "Image 1 is the MODEL HAND photo. Keep it exactly as it is — same hand, pose, fingers, skin tone, lighting, background, framing and any props. Only the fingernails change.",
-        "Image 2 is a photo of a hand-painted press-on nail set. Put this exact set on the hand in image 1, as if the model is wearing it: copy every nail design exactly — same colors, patterns, hand-painted art, charms, gems and finish (glossy, matte, chrome, cat-eye) — and the same nail SHAPE and LENGTH as in image 2. Do not invent, simplify or swap any design.",
-        "Match designs to fingers the way they appear in image 2 (thumb design on the thumb, accent nails on the same fingers). If image 2 does not show which finger each nail belongs to, put the plainer designs on thumb, index and pinky and the most decorated accent nails on the middle and ring fingers.",
+        "Image 2 shows a hand-painted press-on nail set — either worn on a real hand, or as loose nails (on a tray, card, stand, in a box or laid flat). Ignore everything in image 2 except the nails. Put this exact set on the hand in image 1, as if the model is wearing it: copy every nail design exactly — same colors, patterns, hand-painted art, charms, gems and finish (glossy, matte, chrome, cat-eye) — and the same nail SHAPE and LENGTH as in image 2. Do not invent, simplify or swap any design.",
+        "Match designs to fingers the way they appear in image 2 (thumb design on the thumb, accent nails on the same fingers). Loose sets are usually arranged thumb to pinky, largest to smallest. If image 2 does not show which finger each nail belongs to, put the plainer designs on thumb, index and pinky and the most decorated accent nails on the middle and ring fingers.",
         "Each nail must sit naturally on its nail bed, following the finger's angle, curve and perspective, with realistic highlights, reflections and a clean cuticle line. Nails that are hidden in image 1 stay hidden.",
         "Return exactly one photorealistic image. Add no text, letters, logo or watermark.",
     ]
@@ -468,7 +469,7 @@ class App(tk.Tk):
 
             ttk.Button(frm, text="Chọn…", width=8, command=choose).grid(row=row, column=2, **pad)
 
-        picker(1, "Thư mục ảnh nail trên tay", self.v_in, True)
+        picker(1, "Thư mục ảnh bộ nail (trên tay hoặc bộ rời)", self.v_in, True)
         picker(2, "Ảnh hộp nền", self.v_bg, False)
         picker(3, "Ảnh mẫu bố cục (cho ảnh hộp)", self.v_layout, False)
         picker(4, "Ảnh bàn tay mẫu", self.v_hand, False)
@@ -586,7 +587,7 @@ class App(tk.Tk):
         layout = Path(self.v_layout.get()) if self.v_layout.get().strip() else None
         out = Path(self.v_out.get()) if self.v_out.get() else None
         if not photos:
-            return messagebox.showwarning(APP, "Thư mục ảnh nail không có ảnh .jpg/.png/.webp.")
+            return messagebox.showwarning(APP, "Thư mục ảnh bộ nail không có ảnh .jpg/.png/.webp.")
         hand = Path(self.v_hand.get()) if self.v_hand.get().strip() else None
         if not bg and not hand:
             return messagebox.showwarning(APP, "Chọn ảnh hộp nền, ảnh bàn tay mẫu, hoặc cả hai.")

@@ -1,5 +1,9 @@
 # Oreo Nail Batch — có gì mới
 
+## 1.3.1
+- Ảnh đầu vào có thể là bộ nail trên tay hoặc bộ nail rời (khay, thẻ, hộp, bày phẳng)
+- Ảnh chỉ có 1 bàn tay (5 móng) thì ảnh hộp dùng 5 mẫu đó cho cả 2 hàng
+
 ## 1.3.0
 - Mới: chuyển bộ nail lên ảnh bàn tay mẫu (ô "Ảnh bàn tay mẫu")
 - Chọn cả ảnh hộp và ảnh tay mẫu: mỗi bộ nail ra 2 ảnh, lưu vào thư mục hop\ và tay\ (cùng tên)

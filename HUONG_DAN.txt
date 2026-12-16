@@ -22,7 +22,7 @@ B. KHOÁ API (làm 1 lần)
 C. DÙNG
 -------
 1. Chọn 4 mục:
-   - Thư mục ảnh nail trên tay: chứa các ảnh .jpg/.png/.webp
+   - Thư mục ảnh bộ nail: ảnh bộ nail trên tay hoặc bộ nail rời (.jpg/.png/.webp)
    - Ảnh hộp nền: hộp trống có logo
    - Ảnh mẫu bố cục: ví dụ bộ hồng, không bắt buộc
    - Thư mục lưu kết quả
