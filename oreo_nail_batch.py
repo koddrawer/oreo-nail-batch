@@ -23,7 +23,7 @@ from tkinter import filedialog, messagebox, ttk
 from PIL import Image, ImageOps
 
 APP = "Oreo Nail Batch"
-VERSION = "1.2.1"
+VERSION = "1.3.0"
 UPDATE_REPO = "koddrawer/oreo-nail-batch"  # repo công khai chứa bản phát hành (Releases) có file OreoNailBatch.exe
 EXE_NAME = "OreoNailBatch.exe"
 MODEL = "gemini-nano-banana-3"
@@ -71,6 +71,20 @@ NAME_INSTRUCTIONS = """You name hand-painted press-on nail sets for an online sh
 Look at the photo and give the set a short, catchy English product name of 2–3 words, in Title Case, like "Midnight Star", "Royal Bloom", "Cherry Kiss".
 Base it on the colors, motifs and mood you see. No brand names, no numbers, no emoji, no words like "nails", "set" or "press-on".
 Answer with JSON only: {"name":"<name>"}."""
+
+
+def build_hand_prompt(extra: str) -> str:
+    """ảnh 1 = bàn tay mẫu (giữ nguyên), ảnh 2 = bộ nail gốc → khoác bộ nail lên tay mẫu"""
+    lines = [
+        "Image 1 is the MODEL HAND photo. Keep it exactly as it is — same hand, pose, fingers, skin tone, lighting, background, framing and any props. Only the fingernails change.",
+        "Image 2 is a photo of a hand-painted press-on nail set. Put this exact set on the hand in image 1, as if the model is wearing it: copy every nail design exactly — same colors, patterns, hand-painted art, charms, gems and finish (glossy, matte, chrome, cat-eye) — and the same nail SHAPE and LENGTH as in image 2. Do not invent, simplify or swap any design.",
+        "Match designs to fingers the way they appear in image 2 (thumb design on the thumb, accent nails on the same fingers). If image 2 does not show which finger each nail belongs to, put the plainer designs on thumb, index and pinky and the most decorated accent nails on the middle and ring fingers.",
+        "Each nail must sit naturally on its nail bed, following the finger's angle, curve and perspective, with realistic highlights, reflections and a clean cuticle line. Nails that are hidden in image 1 stay hidden.",
+        "Return exactly one photorealistic image. Add no text, letters, logo or watermark.",
+    ]
+    if extra.strip():
+        lines += ["", f"Extra request: {extra.strip()}"]
+    return "\n".join(lines)
 
 
 def clean_name(raw: str) -> str:
@@ -129,34 +143,39 @@ class Engine:
         f = self.c.files.upload(file=str(path), config=types.UploadFileConfig(mime_type=mime_of(path), display_name=path.name))
         return {"file_data": {"mime_type": mime_of(path), "file_uri": f.uri}}
 
-    def submit(self, photos: list[Path], bg: Path, layout: Path | None, out: Path, extra: str, auto_name: bool = True) -> dict:
+    def submit(self, photos: list[Path], bg: Path | None, layout: Path | None, hand: Path | None, out: Path, extra: str, auto_name: bool = True) -> dict:
+        """bg → ảnh hộp; hand → ảnh tay mẫu; có cả hai thì mỗi bộ nail ra 2 ảnh (thư mục hop/ và tay/)"""
         from google.genai import types
 
-        ratio = nearest_ratio(bg)
-        self.log(f"Tải ảnh nền{' và ảnh mẫu' if layout else ''} lên Google…")
-        bg_part = self.upload_image(bg)
-        layout_part = self.upload_image(layout) if layout else None
-        prompt = build_prompt(extra, bool(layout_part))
+        targets = []  # (đuôi key, prompt, ảnh nền đã tải lên, ảnh mẫu bố cục, khung)
+        if bg:
+            self.log(f"Tải ảnh hộp{' và ảnh mẫu bố cục' if layout else ''} lên Google…")
+            layout_part = self.upload_image(layout) if layout else None
+            targets.append(("", build_prompt(extra, bool(layout_part)), self.upload_image(bg), layout_part, nearest_ratio(bg)))
+        if hand:
+            self.log("Tải ảnh tay mẫu lên Google…")
+            targets.append(("-tay", build_hand_prompt(extra), self.upload_image(hand), None, nearest_ratio(hand)))
         jsonl = out / "_requests.jsonl"
         keys: dict[str, str] = {}
         with jsonl.open("w", encoding="utf-8") as f:
             for i, p in enumerate(photos):
-                key = f"img{i:05d}"
-                keys[key] = p.stem
-                parts = [{"text": prompt}, bg_part, {"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(shrink_jpeg(p)).decode()}}]
-                if layout_part:
-                    parts.append(layout_part)
-                req = {
-                    "contents": [{"role": "user", "parts": parts}],
-                    "generationConfig": {"responseModalities": ["IMAGE"], "imageConfig": {"imageSize": SIZE, "aspectRatio": ratio}},
-                }
-                f.write(json.dumps({"key": key, "request": req}) + "\n")
+                base = f"img{i:05d}"
+                keys[base] = p.stem
+                nail = {"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(shrink_jpeg(p)).decode()}}
+                for suffix, prompt, scene, layout_part, ratio in targets:
+                    parts = [{"text": prompt}, scene, nail] + ([layout_part] if layout_part else [])
+                    req = {
+                        "contents": [{"role": "user", "parts": parts}],
+                        "generationConfig": {"responseModalities": ["IMAGE"], "imageConfig": {"imageSize": SIZE, "aspectRatio": ratio}},
+                    }
+                    f.write(json.dumps({"key": base + suffix, "request": req}) + "\n")
                 if (i + 1) % 10 == 0 or i + 1 == len(photos):
                     self.log(f"Chuẩn bị ảnh {i + 1}/{len(photos)}")
         self.log(f"Gửi danh sách yêu cầu ({jsonl.stat().st_size / 1048576:.0f}MB)…")
         up = self.c.files.upload(file=str(jsonl), config=types.UploadFileConfig(display_name="nail-requests", mime_type="jsonl"))
         job = self.c.batches.create(model=MODEL, src=up.name, config={"display_name": f"oreo-nail-{out.name}"[:60]})
-        info = {"job": job.name, "keys": keys, "count": len(photos), "created": time.strftime("%Y-%m-%d %H:%M"), "auto_name": auto_name}
+        info = {"job": job.name, "keys": keys, "count": len(photos) * len(targets), "created": time.strftime("%Y-%m-%d %H:%M"),
+                "auto_name": auto_name, "split": len(targets) > 1}
         if auto_name:
             try:
                 info["name_job"] = self.submit_names(photos, keys, out)
@@ -226,19 +245,21 @@ class Engine:
 
     def rename_folder(self, out: Path, files: list[Path]) -> int:
         """đặt tên ngay cho các ảnh chưa có tên dạng press_on_nails__… → số ảnh đã đổi"""
-        taken: set[str] = set()
+        taken: dict[str, set[str]] = {}
         rows, done = [], 0
+        same: dict[str, str] = {}  # ảnh hộp và ảnh tay của cùng 1 bộ → cùng 1 tên
         for i, f in enumerate(files):
             try:
-                name = self.name_image(f)
+                name = same.get(f.stem) or self.name_image(f)
+                same[f.stem] = name
             except Exception as e:
                 self.log(f"{f.name}: không đặt được tên ({str(e)[:120]})")
                 continue
             if not name:
                 continue
-            target = unique_path(out, NAME_PREFIX + name, f.suffix.lstrip(".").lower(), taken)
+            target = unique_path(f.parent, NAME_PREFIX + name, f.suffix.lstrip(".").lower(), taken.setdefault(str(f.parent), set()))
             f.rename(target)
-            rows.append(f"{f.stem},{target.name}")
+            rows.append(f"{f.relative_to(out).with_suffix('').as_posix()},{target.relative_to(out).as_posix()}")
             done += 1
             self.log(f"Đặt tên {i + 1}/{len(files)}: {target.name}")
         if rows:
@@ -248,7 +269,7 @@ class Engine:
             new = {}
             for r in rows:
                 stem, res = r.split(",", 1)
-                prev = next((k for k in by_result if Path(k).stem == stem), None)
+                prev = next((k for k in by_result if Path(k).with_suffix("").as_posix() == stem), None)
                 new[res] = by_result.pop(prev) if prev else stem
             merged = [f"{o},{r}" for r, o in by_result.items()] + [f"{o},{r}" for r, o in new.items()]
             csv.write_text("anh_goc,anh_ket_qua\n" + "\n".join(merged), encoding="utf-8-sig")
@@ -288,7 +309,7 @@ class Engine:
 
     def download(self, job, info: dict, out: Path, names: dict[str, str] | None = None) -> tuple[int, list[str]]:
         names = names or {}
-        taken: set[str] = set()
+        taken: dict[str, set[str]] = {}
         renamed: list[str] = []
         results = out / "_results.jsonl"
         self.log("Tải kết quả về…")
@@ -301,22 +322,26 @@ class Engine:
                     continue
                 row = json.loads(line)
                 key = row.get("key", "")
-                name = info["keys"].get(key, key or "unknown")
+                base, _, kind = key.partition("-")
+                name = info["keys"].get(base, key or "unknown")
+                folder = out / ("tay" if kind else "hop") if info.get("split") else (out if not kind else out)
+                folder.mkdir(exist_ok=True)
                 resp = row.get("response") or {}
                 cands = resp.get("candidates") or [{}]
                 parts = (cands[0].get("content") or {}).get("parts") or []
                 img = next((p.get("inlineData") or p.get("inline_data") for p in parts if p.get("inlineData") or p.get("inline_data")), None)
                 if not img:
                     reason = row.get("error") or cands[0].get("finishReason") or (resp.get("promptFeedback") or {}).get("blockReason") or "không có ảnh"
-                    errors.append(f"{name}: {reason}")
+                    errors.append(f"{name}{' (tay mẫu)' if kind else ''}: {reason}")
                     continue
                 mime = img.get("mimeType") or img.get("mime_type") or "image/png"
                 ext = "jpg" if "jpeg" in mime else mime.split("/")[-1]
-                target = unique_path(out, NAME_PREFIX + names[key], ext, taken) if key in names else unique_path(out, name, ext, taken)
+                taken_here = taken.setdefault(str(folder), set())
+                target = unique_path(folder, NAME_PREFIX + names[base], ext, taken_here) if base in names else unique_path(folder, name, ext, taken_here)
                 target.write_bytes(base64.b64decode(img["data"]))
-                if key not in names:
+                if base not in names:
                     self.unnamed.append(target)
-                renamed.append(f"{name},{target.name}")
+                renamed.append(f"{name},{target.relative_to(out).as_posix()}")
                 ok += 1
         results.unlink(missing_ok=True)
         if renamed:
@@ -394,11 +419,12 @@ class App(tk.Tk):
         self.v_in = tk.StringVar(value=s.get("input", ""))
         self.v_bg = tk.StringVar(value=s.get("background", ""))
         self.v_layout = tk.StringVar(value=s.get("layout", ""))
+        self.v_hand = tk.StringVar(value=s.get("hand", ""))
         self.v_out = tk.StringVar(value=s.get("output", ""))
         self.v_info = tk.StringVar(value="")
         self.v_autoname = tk.BooleanVar(value=s.get("auto_name", True))
         self.build()
-        for v in (self.v_in, self.v_out):
+        for v in (self.v_in, self.v_out, self.v_bg, self.v_hand):
             v.trace_add("write", lambda *_: self.refresh_info())
         self.refresh_info()
         self.after(200, self.pump)
@@ -414,7 +440,7 @@ class App(tk.Tk):
 
     def save_settings(self):
         SETTINGS_DIR.mkdir(parents=True, exist_ok=True)
-        data = {"key": self.v_key.get().strip(), "input": self.v_in.get(), "background": self.v_bg.get(), "layout": self.v_layout.get(), "output": self.v_out.get(),
+        data = {"key": self.v_key.get().strip(), "input": self.v_in.get(), "background": self.v_bg.get(), "layout": self.v_layout.get(), "hand": self.v_hand.get(), "output": self.v_out.get(),
                 "extra": self.t_extra.get("1.0", "end").strip(), "auto_name": self.v_autoname.get()}
         SETTINGS.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
 
@@ -444,19 +470,20 @@ class App(tk.Tk):
 
         picker(1, "Thư mục ảnh nail trên tay", self.v_in, True)
         picker(2, "Ảnh hộp nền", self.v_bg, False)
-        picker(3, "Ảnh mẫu bố cục (tuỳ chọn)", self.v_layout, False)
-        picker(4, "Thư mục lưu kết quả", self.v_out, True)
+        picker(3, "Ảnh mẫu bố cục (cho ảnh hộp)", self.v_layout, False)
+        picker(4, "Ảnh bàn tay mẫu", self.v_hand, False)
+        picker(5, "Thư mục lưu kết quả", self.v_out, True)
 
-        ttk.Label(frm, text="Yêu cầu thêm (tiếng Anh, tuỳ chọn)").grid(row=5, column=0, sticky="nw", **pad)
+        ttk.Label(frm, text="Yêu cầu thêm (tiếng Anh, tuỳ chọn)").grid(row=6, column=0, sticky="nw", **pad)
         self.t_extra = tk.Text(frm, height=3, wrap="word")
-        self.t_extra.grid(row=5, column=1, columnspan=2, sticky="ew", **pad)
+        self.t_extra.grid(row=6, column=1, columnspan=2, sticky="ew", **pad)
         self.t_extra.insert("1.0", self.load_settings().get("extra", ""))
 
-        ttk.Checkbutton(frm, text="Tự đặt tên ảnh (press_on_nails__Ten_Bo_Nail)", variable=self.v_autoname).grid(row=6, column=1, sticky="w", **pad)
-        ttk.Label(frm, textvariable=self.v_info, foreground="#6b4b3e").grid(row=6, column=0, sticky="w", **pad)
+        ttk.Checkbutton(frm, text="Tự đặt tên ảnh (press_on_nails__Ten_Bo_Nail)", variable=self.v_autoname).grid(row=7, column=1, columnspan=2, sticky="e", **pad)
+        ttk.Label(frm, textvariable=self.v_info, foreground="#6b4b3e").grid(row=7, column=0, columnspan=2, sticky="w", **pad)
 
         bar = ttk.Frame(frm)
-        bar.grid(row=7, column=0, columnspan=3, sticky="ew", **pad)
+        bar.grid(row=8, column=0, columnspan=3, sticky="ew", **pad)
         self.b_send = ttk.Button(bar, text="Gửi tạo ảnh", command=self.on_send)
         self.b_send.pack(side="left")
         self.b_check = ttk.Button(bar, text="Kiểm tra / tải kết quả", command=self.on_check)
@@ -464,18 +491,18 @@ class App(tk.Tk):
         self.b_cancel = ttk.Button(bar, text="Huỷ job", command=self.on_cancel)
         self.b_cancel.pack(side="left")
         bar2 = ttk.Frame(frm)
-        bar2.grid(row=8, column=0, columnspan=3, sticky="ew", **pad)
+        bar2.grid(row=9, column=0, columnspan=3, sticky="ew", **pad)
         ttk.Button(bar2, text="Đặt tên ảnh trong thư mục", command=self.on_rename).pack(side="left")
         ttk.Button(bar2, text="Mở thư mục kết quả", command=self.open_out).pack(side="left", padx=8)
         self.b_update = ttk.Button(bar2, text="Kiểm tra cập nhật", command=lambda: self.check_update(manual=True))
         self.b_update.pack(side="right")
 
         self.prog = ttk.Progressbar(frm, mode="indeterminate")
-        self.prog.grid(row=9, column=0, columnspan=3, sticky="ew", **pad)
+        self.prog.grid(row=10, column=0, columnspan=3, sticky="ew", **pad)
 
         self.t_log = tk.Text(frm, height=14, state="disabled", wrap="word", background="#fbf6f3")
-        self.t_log.grid(row=10, column=0, columnspan=3, sticky="nsew", **pad)
-        frm.rowconfigure(10, weight=1)
+        self.t_log.grid(row=11, column=0, columnspan=3, sticky="nsew", **pad)
+        frm.rowconfigure(11, weight=1)
         self.log(f"Ảnh ra {SIZE} · model {MODEL} · Batch API (giá 1/2). Thường xong trong vài phút tới vài giờ, tối đa 24 giờ.")
         out = self.v_out.get()
         if out and (Path(out) / JOB_FILE).exists():
@@ -517,8 +544,9 @@ class App(tk.Tk):
 
     def refresh_info(self):
         n = len(list_photos(self.v_in.get())) if self.v_in.get() else 0
-        cost = n * USD_PER_IMAGE
-        txt = f"{n} ảnh · ước tính ~${cost:.2f} (~{cost * VND_PER_USD:,.0f}đ)".replace(",", ".") if n else "Chọn thư mục ảnh để xem số ảnh và chi phí ước tính."
+        kinds = [k for k, v in (("hộp", self.v_bg), ("tay mẫu", self.v_hand)) if v.get().strip()]
+        cost = n * max(1, len(kinds)) * USD_PER_IMAGE
+        txt = f"{n} bộ × {' + '.join(kinds) or '?'} · ước tính ~${cost:.2f} (~{cost * VND_PER_USD:,.0f}đ)".replace(",", ".") if n else "Chọn thư mục ảnh để xem số ảnh và chi phí ước tính."
         self.v_info.set(txt)
 
     def open_out(self):
@@ -559,8 +587,15 @@ class App(tk.Tk):
         out = Path(self.v_out.get()) if self.v_out.get() else None
         if not photos:
             return messagebox.showwarning(APP, "Thư mục ảnh nail không có ảnh .jpg/.png/.webp.")
-        if not bg or not bg.is_file():
-            return messagebox.showwarning(APP, "Chọn ảnh hộp nền.")
+        hand = Path(self.v_hand.get()) if self.v_hand.get().strip() else None
+        if not bg and not hand:
+            return messagebox.showwarning(APP, "Chọn ảnh hộp nền, ảnh bàn tay mẫu, hoặc cả hai.")
+        if bg and not bg.is_file():
+            return messagebox.showwarning(APP, "Không thấy ảnh hộp nền.")
+        if hand and not hand.is_file():
+            return messagebox.showwarning(APP, "Không thấy ảnh bàn tay mẫu.")
+        if not bg:
+            layout = None
         if layout and not layout.is_file():
             return messagebox.showwarning(APP, "Không thấy ảnh mẫu bố cục.")
         if not out:
@@ -568,8 +603,10 @@ class App(tk.Tk):
         out.mkdir(parents=True, exist_ok=True)
         if (out / JOB_FILE).exists() and not messagebox.askyesno(APP, "Thư mục kết quả đang có job trước đó chưa tải.\nVẫn gửi job mới (job cũ sẽ không tải được từ app nữa)?"):
             return
-        cost = len(photos) * USD_PER_IMAGE
-        if not messagebox.askyesno(APP, f"Gửi {len(photos)} ảnh lên Google để tạo ảnh {SIZE}?\nChi phí ước tính ~${cost:.2f} (~{cost * VND_PER_USD:,.0f}đ).".replace(",", ".")):
+        per = (1 if bg else 0) + (1 if hand else 0)
+        cost = len(photos) * per * USD_PER_IMAGE
+        what = " và ".join(x for x, on in (("vào hộp", bg), ("lên tay mẫu", hand)) if on)
+        if not messagebox.askyesno(APP, f"Gửi {len(photos)} bộ nail để ghép {what} ({len(photos) * per} ảnh {SIZE})?" + ("\nẢnh hộp lưu vào thư mục hop\\, ảnh tay mẫu vào thư mục tay\\." if per > 1 else "") + f"\nChi phí ước tính ~${cost:.2f} (~{cost * VND_PER_USD:,.0f}đ).".replace(",", ".")):
             return
         eng = self.engine()
         if not eng:
@@ -579,7 +616,7 @@ class App(tk.Tk):
         auto_name = self.v_autoname.get()
 
         def work():
-            info = eng.submit(photos, bg, layout, out, extra, auto_name)
+            info = eng.submit(photos, bg, layout, hand, out, extra, auto_name)
             self.log(f"Đã gửi job ({info['count']} ảnh). App tự kiểm tra mỗi phút; có thể tắt app, mở lại bấm \"Kiểm tra / tải kết quả\".")
             self.watch(eng, out)
 
@@ -631,7 +668,7 @@ class App(tk.Tk):
 
     def on_rename(self):
         out = Path(self.v_out.get()) if self.v_out.get() else None
-        files = [f for f in list_photos(str(out))] if out else []
+        files = [f for d in ((out, out / "hop", out / "tay") if out else ()) for f in list_photos(str(d))]
         files = [f for f in files if not f.stem.lower().startswith(NAME_PREFIX)]
         if not files:
             return messagebox.showinfo(APP, "Thư mục kết quả không có ảnh nào cần đặt tên.")
